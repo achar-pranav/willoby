@@ -5,10 +5,24 @@ import logging
 import socket
 import ssl
 import threading
-from datetime import datetime
+import time
+from collections import deque
+from datetime import datetime, timedelta
+from datetime import time as dt_time # Alias to avoid conflict with time module
+import pytz
 
 CERTFILE = 'server.crt'
 KEYFILE = 'server.key'
+
+# Global list to hold active client connections and a lock for thread safety
+CLIENT_CONNECTIONS = deque()
+CONNECTIONS_LOCK = threading.Lock()
+
+# Indian Standard Time (IST) timezone object
+IST = pytz.timezone('Asia/Kolkata')
+
+# Flag to ensure the good morning message is sent only once per day
+MORNING_MESSAGE_SENT_TODAY = False
 
 logging.basicConfig(level=logging.INFO, format='[%(asctime)s][%(levelname)s] %(message)s')
 
@@ -18,11 +32,33 @@ def send_response(conn, response):
         encoded = (json.dumps(response) + '\n').encode('utf-8')
         conn.sendall(encoded)
     except Exception as exc:
-        logging.warning('Send failed: %s', exc)
+        # Client might have disconnected, or other network issue
+        logging.debug('Send failed to a client: %s', exc)
+
+
+def send_good_morning_message():
+    global MORNING_MESSAGE_SENT_TODAY
+    message = {'status': 'info', 'command': 'broadcast', 'payload': {'message': 'Good Morning!'}}
+    logging.info('Sending good morning message to all connected clients.')
+    connections_to_remove = []
+    with CONNECTIONS_LOCK:
+        for conn in list(CLIENT_CONNECTIONS): # Iterate over a copy to allow modification
+            try:
+                send_response(conn, message)
+            except Exception:
+                # If sending fails, assume client is disconnected and mark for removal
+                connections_to_remove.append(conn)
+                logging.debug('Failed to send good morning message to a client, marking for removal.')
+        for conn in connections_to_remove:
+            CLIENT_CONNECTIONS.remove(conn)
+    MORNING_MESSAGE_SENT_TODAY = True
+    logging.info('Good morning message broadcast complete.')
 
 
 def handle_client(conn, addr):
     logging.info('Client connected: %s', addr)
+    with CONNECTIONS_LOCK:
+        CLIENT_CONNECTIONS.append(conn)
     try:
         with conn:
             while True:
@@ -87,6 +123,11 @@ def handle_client(conn, addr):
         logging.warning('SSL error for client %s: %s', addr, e)
     except Exception as e:
         logging.exception('Unexpected error in client handler for %s: %s', addr, e)
+    finally:
+        with CONNECTIONS_LOCK:
+            if conn in CLIENT_CONNECTIONS:
+                CLIENT_CONNECTIONS.remove(conn)
+        logging.info('Client handler finished for %s', addr)
 
 
 if __name__ == '__main__':
@@ -113,6 +154,10 @@ if __name__ == '__main__':
         logging.error('Generate one with: openssl req -x509 -nodes -days 365 -newkey rsa:2048 -keyout %s -out %s -subj "/CN=localhost"', args.key, args.cert)
         raise
 
+    # Start the morning message scheduler in a daemon thread
+    scheduler_thread = threading.Thread(target=morning_message_scheduler, daemon=True)
+    scheduler_thread.start()
+
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind((args.host, args.port))
@@ -131,3 +176,38 @@ if __name__ == '__main__':
 
             t = threading.Thread(target=handle_client, args=(tls_conn, client_addr), daemon=True)
             t.start()
+
+
+def morning_message_scheduler():
+    global MORNING_MESSAGE_SENT_TODAY
+    logging.info('Morning message scheduler started.')
+    while True:
+        now_ist = datetime.now(IST)
+        
+        # Target time for 9 AM IST today
+        target_9am_ist_today = now_ist.replace(hour=9, minute=0, second=0, microsecond=0)
+
+        # Determine the next target 9 AM IST
+        if now_ist < target_9am_ist_today:
+            # 9 AM hasn't passed today yet
+            next_send_time = target_9am_ist_today
+        else:
+            # 9 AM has already passed today, schedule for tomorrow
+            next_send_time = target_9am_ist_today + timedelta(days=1)
+            MORNING_MESSAGE_SENT_TODAY = False # Reset for the new day
+
+        time_to_sleep = (next_send_time - now_ist).total_seconds()
+        
+        logging.info('Next good morning message scheduled for %s IST (in %.1f seconds).', next_send_time.isoformat(), time_to_sleep)
+        
+        # Ensure positive sleep duration, minimum 1 second to avoid busy-waiting
+        if time_to_sleep <= 0:
+            time_to_sleep = 1
+
+        time.sleep(time_to_sleep)
+        
+        # After waking up, it should be exactly or very close to the scheduled time
+        # Send message if the flag allows (it should be False at this point due to previous resets)
+        if not MORNING_MESSAGE_SENT_TODAY:
+            send_good_morning_message()
+            # send_good_morning_message will set MORNING_MESSAGE_SENT_TODAY = True
